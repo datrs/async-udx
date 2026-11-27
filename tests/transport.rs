@@ -146,7 +146,10 @@ async fn datagrams_flow_both_ways_over_a_custom_transport() -> io::Result<()> {
     assert_eq!(msg, b"pong");
     assert_eq!(from, b_addr);
 
-    assert!(sent.load(Ordering::SeqCst) > 0, "poll_send was never called");
+    assert!(
+        sent.load(Ordering::SeqCst) > 0,
+        "poll_send was never called"
+    );
     assert!(
         received.load(Ordering::SeqCst) > 0,
         "poll_recv was never called"

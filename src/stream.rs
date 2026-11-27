@@ -385,17 +385,16 @@ impl UdxStreamInner {
                 if packet.waiting.load(Ordering::SeqCst) {
                     continue;
                 }
-                let may_retransmit = packet.transmits.fetch_update(
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                    |transmits| {
-                        if transmits > UDX_MAX_TRANSMITS as usize {
-                            None
-                        } else {
-                            Some(transmits + 1)
-                        }
-                    },
-                );
+                let may_retransmit =
+                    packet
+                        .transmits
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |transmits| {
+                            if transmits > UDX_MAX_TRANSMITS as usize {
+                                None
+                            } else {
+                                Some(transmits + 1)
+                            }
+                        });
                 if may_retransmit.is_err() {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
