@@ -113,7 +113,10 @@ impl UdxSocket {
             }),
         );
         if replaced.is_some() {
-            warn!(local_id, "create_stream replaced an existing stream with the same local id");
+            warn!(
+                local_id,
+                "create_stream replaced an existing stream with the same local id"
+            );
         } else {
             debug!(local_id, "create_stream");
         }

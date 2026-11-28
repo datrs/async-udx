@@ -26,8 +26,14 @@ use crate::packet::{Header, IncomingPacket, Packet, PacketRef, PacketSet, read_u
 use crate::socket::EventIncoming;
 use crate::udp::UdpState;
 
-const SSTHRESH: usize = 0xffff;
+/// Initial slow-start threshold. Lowered to half the data in flight on every loss.
+const INITIAL_SSTHRESH: usize = 0xffff;
 const MAX_SEGMENTS: usize = 10;
+/// Pure acks repeating the same sequence number, while data is outstanding, that mean the packet
+/// after it was lost (TCP's fast retransmit threshold).
+const DUPLICATE_ACKS_FOR_FAST_RETRANSMIT: u32 = 3;
+/// Shortest wait for an ack before a loss probe.
+const MIN_LOSS_PROBE_TIMEOUT: Duration = Duration::from_millis(10);
 // const MAX_SEGMENTS: usize = 1;
 
 #[derive(Debug, Default, Clone)]
@@ -137,12 +143,18 @@ impl UdxStream {
             seq_flushed: 0,
             inflight: 0,
             cwnd: 2 * UDX_MTU,
+            ssthresh: INITIAL_SSTHRESH,
+            duplicate_acks: 0,
+            fast_recovery_until: None,
             remote_acked: 0,
             read_cursor: 0,
             srtt: Duration::ZERO,
             rttvar: Duration::ZERO,
             rto_timeout: Box::pin(tokio::time::sleep(rto)),
             rto,
+            loss_probe_timeout: Box::pin(tokio::time::sleep(rto)),
+            loss_probes_without_progress: 0,
+            has_rtt_sample: false,
             send_tx,
             send_queue: VecDeque::new(),
             outgoing: HashMap::new(),
@@ -241,8 +253,24 @@ pub(crate) struct UdxStreamInner {
     remote_acked: u32, // highest ack we received from the remote
     inflight: usize,   // amount of bytes that are sent but not acked
     cwnd: usize,
+    /// Slow start below this window, congestion avoidance above it.
+    ssthresh: usize,
+    /// Pure acks in a row that repeated `remote_acked` while data was outstanding.
+    duplicate_acks: u32,
+    /// Set by a fast retransmit to the highest seq sent at that moment: until the remote acks
+    /// past it, an ack that advances but stops short means the next packet was lost too.
+    fast_recovery_until: Option<u32>,
     rto: Duration,
     rto_timeout: Pin<Box<Sleep>>,
+    /// Fires when outstanding data has gone unacked for a couple of round trips: the first
+    /// unacked packet (or its retransmission) was probably lost with nothing sent after it to
+    /// produce duplicate acks. See [`UdxStreamInner::poll_loss_probe`].
+    loss_probe_timeout: Pin<Box<Sleep>>,
+    /// Loss probes since the last ack that advanced. Each doubles the next probe's wait.
+    loss_probes_without_progress: u32,
+    /// Whether `srtt` holds a measurement. Not `srtt != 0`: send times have millisecond
+    /// resolution, so on loopback or a LAN every round trip measures 0.
+    has_rtt_sample: bool,
     rttvar: Duration,
     srtt: Duration,
 
@@ -339,6 +367,7 @@ impl UdxStreamInner {
 
     fn poll_drive(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
         self.poll_incoming(cx)?;
+        self.poll_loss_probe(cx)?;
         self.poll_check_timeouts(cx)?;
         self.flush_waiting_packets();
         self.poll_transmit(cx);
@@ -349,6 +378,67 @@ impl UdxStreamInner {
         if let Some(waker) = self.drive_waker.take() {
             waker.wake();
         }
+    }
+
+    /// How long to wait for an ack before a loss probe: two smoothed round trips (at least
+    /// [`MIN_LOSS_PROBE_TIMEOUT`]), doubled for each probe already sent without progress, and
+    /// never longer than the retransmit timeout. Before any round trip has been measured, the
+    /// retransmit timeout itself.
+    fn loss_probe_wait(&self) -> Duration {
+        if !self.has_rtt_sample {
+            return self.rto;
+        }
+        let base = (2 * self.srtt).max(MIN_LOSS_PROBE_TIMEOUT);
+        base.saturating_mul(1 << self.loss_probes_without_progress.min(16))
+            .min(self.rto)
+    }
+
+    fn arm_loss_probe(&mut self) {
+        trace!(
+            lid = self.local_id,
+            srtt = ?self.srtt,
+            wait = ?self.loss_probe_wait(),
+            "arm loss probe"
+        );
+        let deadline = tokio::time::Instant::now() + self.loss_probe_wait();
+        self.loss_probe_timeout.as_mut().reset(deadline);
+    }
+
+    /// Retransmit the first unacked packet when nothing has been acked for
+    /// [`Self::loss_probe_wait`] while data is outstanding. Fast retransmit needs later packets
+    /// to arrive and produce duplicate acks; this covers losses with nothing after them: the
+    /// last packets of a burst, or a lost retransmission while the window is full. Without it
+    /// those wait for the retransmit timeout, at least a second (the tail loss probe of RFC
+    /// 8985, aimed at the first unacked packet since acks here are cumulative).
+    fn poll_loss_probe(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        if self.loss_probe_timeout.as_mut().poll(cx).is_pending() {
+            return Ok(());
+        }
+        if self.remote_acked == self.seq {
+            // Nothing outstanding; re-armed when data is next sent.
+            return Ok(());
+        }
+        let seq = self.remote_acked;
+        self.loss_probes_without_progress += 1;
+        debug!(
+            lid = self.local_id,
+            rid = self.remote_id,
+            seq,
+            probes = self.loss_probes_without_progress,
+            srtt = ?self.srtt,
+            "loss probe: no ack for a while, retransmitting the first unacked packet"
+        );
+        self.send_again(seq)?;
+        // Several packets in a row may be gone. In recovery, each ack the probe brings back
+        // retransmits the next hole at once (see `handle_incoming_max_remote_ack`) instead of
+        // waiting for another probe. The window is left alone, as in RFC 8985.
+        if self.fast_recovery_until.is_none() {
+            self.fast_recovery_until = Some(self.seq);
+        }
+        self.arm_loss_probe();
+        // Register the re-armed timer with this task.
+        let _ = self.loss_probe_timeout.as_mut().poll(cx);
+        Ok(())
     }
 
     fn poll_check_timeouts(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
@@ -366,7 +456,10 @@ impl UdxStreamInner {
         self.rto_timeout.as_mut().reset(next);
         // shrink the window
         let old_cwnd = self.cwnd;
+        self.ssthresh = (self.inflight / 2).max(2 * UDX_MTU);
         self.cwnd = UDX_MTU.max(self.cwnd / 2);
+        self.duplicate_acks = 0;
+        self.fast_recovery_until = None;
         debug!(
             lid = self.local_id,
             rid = self.remote_id,
@@ -385,22 +478,7 @@ impl UdxStreamInner {
                 if packet.waiting.load(Ordering::SeqCst) {
                     continue;
                 }
-                let may_retransmit =
-                    packet
-                        .transmits
-                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |transmits| {
-                            if transmits > UDX_MAX_TRANSMITS as usize {
-                                None
-                            } else {
-                                Some(transmits + 1)
-                            }
-                        });
-                if may_retransmit.is_err() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "Max retransmits reached without ack",
-                    ));
-                }
+                count_retransmit(packet)?;
                 packet.waiting.store(true, Ordering::SeqCst);
                 self.inflight -= packet.len();
             }
@@ -494,14 +572,79 @@ impl UdxStreamInner {
                 }
                 Poll::Ready(Some(event)) => match event {
                     EventIncoming::Packet(packet) => {
-                        remote_ack = remote_ack.max(packet.ack());
+                        let ack = packet.ack();
+                        let highest_ack_so_far = self.remote_acked.max(remote_ack);
+                        // The receiver acks every data packet with the next seq it expects, so
+                        // acks that repeat while data is outstanding mean it got later packets
+                        // but not that one. Only pure acks count: a data packet from the other
+                        // direction just carries the current ack.
+                        if !packet.has_type(UDX_HEADER_DATA)
+                            && ack == highest_ack_so_far
+                            && highest_ack_so_far < self.seq
+                        {
+                            self.on_duplicate_ack(ack)?;
+                        }
+                        remote_ack = remote_ack.max(ack);
                         self.handle_incoming(packet);
-                        // self.send_acks();
                     }
                 },
             }
         }
-        self.handle_incoming_max_remote_ack(remote_ack);
+        self.handle_incoming_max_remote_ack(remote_ack)?;
+        Ok(())
+    }
+
+    /// A pure ack repeating `ack`. On the third, take packet `ack` as lost: retransmit it now
+    /// instead of waiting for the retransmit timeout (at least a second), halve the window, and
+    /// enter recovery until everything sent so far is acked (TCP's fast retransmit and
+    /// recovery, RFC 5681 and NewReno, RFC 6582).
+    fn on_duplicate_ack(&mut self, ack: u32) -> io::Result<()> {
+        self.duplicate_acks += 1;
+        if self.duplicate_acks != DUPLICATE_ACKS_FOR_FAST_RETRANSMIT
+            || self.fast_recovery_until.is_some()
+        {
+            return Ok(());
+        }
+        let old_cwnd = self.cwnd;
+        self.ssthresh = (self.inflight / 2).max(2 * UDX_MTU);
+        self.cwnd = self.ssthresh;
+        self.fast_recovery_until = Some(self.seq);
+        debug!(
+            lid = self.local_id,
+            rid = self.remote_id,
+            seq = ack,
+            "fast retransmit after {} duplicate acks; cwnd {} -> {}",
+            DUPLICATE_ACKS_FOR_FAST_RETRANSMIT,
+            old_cwnd,
+            self.cwnd
+        );
+        self.retransmit_now(ack)
+    }
+
+    /// Send packet `seq` again at once, outside the congestion window (it is already counted
+    /// in `inflight`). Nothing to do if it was acked meanwhile, or if the retransmit timeout
+    /// already queued it.
+    fn retransmit_now(&mut self, seq: u32) -> io::Result<()> {
+        self.send_again(seq)?;
+        self.rto_timeout
+            .as_mut()
+            .reset(tokio::time::Instant::now().checked_add(self.rto).unwrap());
+        Ok(())
+    }
+
+    /// Queue packet `seq` to be sent again, outside the congestion window. Leaves the
+    /// retransmit timeout alone.
+    fn send_again(&mut self, seq: u32) -> io::Result<()> {
+        let Some(packet) = self.outgoing.get(&seq) else {
+            return Ok(());
+        };
+        if packet.waiting.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        count_retransmit(packet)?;
+        self.send_queue
+            .push_back(PacketRef::Shared(Arc::clone(packet)));
+        self.wake_driver();
         Ok(())
     }
 
@@ -529,10 +672,12 @@ impl UdxStreamInner {
     //     }
     // }
 
-    fn handle_incoming_max_remote_ack(&mut self, ack: u32) {
+    fn handle_incoming_max_remote_ack(&mut self, ack: u32) -> io::Result<()> {
         if ack <= self.remote_acked {
-            return;
+            return Ok(());
         }
+        self.duplicate_acks = 0;
+        self.loss_probes_without_progress = 0;
 
         while self.remote_acked < ack {
             self.remote_acked += 1;
@@ -556,6 +701,18 @@ impl UdxStreamInner {
         self.rto_timeout
             .as_mut()
             .reset(tokio::time::Instant::now().checked_add(self.rto).unwrap());
+        self.arm_loss_probe();
+
+        if let Some(recovery_point) = self.fast_recovery_until {
+            if self.remote_acked >= recovery_point {
+                self.fast_recovery_until = None;
+            } else {
+                // A partial ack: the remote got the retransmission but is still missing the
+                // packet after it, lost in the same burst. Send that one too, now.
+                self.retransmit_now(self.remote_acked)?;
+            }
+        }
+        Ok(())
     }
 
     fn handle_remote_ack_for_packet(&mut self, packet: &Packet) {
@@ -566,10 +723,12 @@ impl UdxStreamInner {
         self.stats.inflight_packets -= 1;
 
         // recalculate timings
-        if !packet.time_sent.is_empty() && packet.transmits.load(Ordering::SeqCst) == 1 {
+        // Karn's rule: only a packet sent once gives an unambiguous round trip time.
+        if !packet.time_sent.is_empty() && packet.transmits.load(Ordering::SeqCst) == 0 {
             let rtt = packet.time_sent.elapsed();
             // First round trip time sample
-            if self.srtt.is_zero() {
+            if !self.has_rtt_sample {
+                self.has_rtt_sample = true;
                 self.srtt = rtt;
                 self.rttvar = rtt / 2;
                 self.rto = self.srtt + UDX_CLOCK_GRANULARITY_MS.max(4 * self.rttvar);
@@ -690,7 +849,7 @@ impl UdxStreamInner {
 
         // congestion control..
         if header.ack > self.remote_acked {
-            if self.cwnd < SSTHRESH {
+            if self.cwnd < self.ssthresh {
                 self.cwnd += UDX_MTU;
             } else {
                 self.cwnd += ((UDX_MTU * UDX_MTU) / self.cwnd).max(1);
@@ -741,8 +900,16 @@ impl UdxStreamInner {
             return 0;
         }
         let packet = self.create_packet(UDX_HEADER_DATA, &buf[..len]);
+        // The socket driver stamps the real send time once the datagram is out, but on a fast
+        // link the ack can be handled before that, and a packet without a send time gives no
+        // round-trip sample. Stamp it now so it always does, at worst a little long.
+        packet.time_sent.set_now();
         let packet = Arc::new(packet);
 
+        if self.remote_acked == self.seq {
+            // First packet outstanding: start waiting for its ack.
+            self.arm_loss_probe();
+        }
         self.seq += 1;
 
         self.stats.inflight_bytes += packet.data_len();
@@ -829,4 +996,21 @@ impl Debug for UdxStream {
         let inner = self.0.lock("UdxStream::debug");
         write!(f, "{:#?}", *inner)
     }
+}
+
+/// Count one more transmission of `packet`, failing once it has been sent
+/// [`UDX_MAX_TRANSMITS`] times without being acked.
+fn count_retransmit(packet: &Packet) -> io::Result<()> {
+    packet
+        .transmits
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |transmits| {
+            (transmits <= UDX_MAX_TRANSMITS as usize).then_some(transmits + 1)
+        })
+        .map(|_| ())
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Max retransmits reached without ack",
+            )
+        })
 }
