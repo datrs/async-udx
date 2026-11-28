@@ -11,7 +11,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Transmit::ttl` sets a per-datagram TTL, sent as an `IP_TTL` (IPv4) or `IPV6_HOPLIMIT` (IPv6) control message. The non-unix fallback sets it as a socket option when the value changes (untested).
+- `UdpState::with_max_gso_segments` builds a `UdpState` with a given GSO segment limit, for transports that are not kernel sockets.
+
 ### Changed
+
+- **Breaking:** `Transmit` has a new public `ttl` field, so code constructing it with a struct literal must set it.
+- Control message buffer grows from 88 to 112 bytes to fit the TTL message.
 
 ### Removed
 
