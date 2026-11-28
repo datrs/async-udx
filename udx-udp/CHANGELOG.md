@@ -11,6 +11,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+### Changed
+
+### Removed
+
+
+
+## [0.3.0] - 2026-11-28
+
+### Added
+
 - `Transmit::ttl` sets a per-datagram TTL, sent as an `IP_TTL` (IPv4) or `IPV6_HOPLIMIT` (IPv6) control message. The non-unix fallback sets it as a socket option when the value changes (untested).
 - `UdpState::with_max_gso_segments` builds a `UdpState` with a given GSO segment limit, for transports that are not kernel sockets.
 
@@ -33,5 +43,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 
 <!-- next-url -->
-[Unreleased]: https://github.com/datrs/async-udx/compare/udx-udp-v0.2.0...HEAD
+[Unreleased]: https://github.com/datrs/async-udx/compare/udx-udp-v0.3.0...HEAD
+[0.3.0]: https://github.com/datrs/async-udx/compare/udx-udp-v0.2.0...udx-udp-v0.3.0
 [0.2.0]: https://github.com/datrs/async-udx/compare/v0.1.0...udx-udp-v0.2.0

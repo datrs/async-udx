@@ -11,6 +11,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+### Changed
+
+### Removed
+
+
+
+## [0.3.0] - 2026-11-28
+
+### Added
+
 - `UdxSocket::send_with_ttl` sends a datagram with a per-datagram TTL (IPv4) or hop limit (IPv6). Holepunching uses this to send low-TTL packets that open a mapping on the local NAT but expire before reaching the remote one, which would otherwise see them as a port scan. Stream traffic still uses the default TTL.
 - `Transport` trait (`poll_send` / `poll_recv` / `local_addr` / `udp_state`) and `UdxSocket::with_transport`, so a socket can run on a caller-supplied transport, such as a simulated network for testing holepunching, instead of a kernel UDP socket.
 - `udp` module re-exports `udx-udp`, so an out-of-tree `Transport` can name `Transmit` and `RecvMeta` without a separate (and possibly mismatched) `udx-udp` dependency.
@@ -36,5 +46,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 
 <!-- next-url -->
-[Unreleased]: https://github.com/datrs/async-udx/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/datrs/async-udx/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/datrs/async-udx/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/datrs/async-udx/compare/v0.1.0...v0.2.0
