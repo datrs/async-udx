@@ -19,7 +19,7 @@ use std::time::Duration;
 use std::time::Instant;
 use tokio::sync::mpsc::{self, UnboundedReceiver as Receiver, UnboundedSender as Sender};
 use tokio::time::Sleep;
-use tracing::{debug, trace};
+use tracing::{debug, trace, warn};
 
 use crate::constants::UDX_DEFAULT_TTL;
 use crate::constants::UDX_HEADER_SIZE;
@@ -104,7 +104,7 @@ impl UdxSocket {
     }
 
     pub fn create_stream(&self, local_id: u32) -> io::Result<HalfOpenStreamHandle> {
-        self.0.lock("UdxSocket::make_stream").streams.insert(
+        let replaced = self.0.lock("UdxSocket::make_stream").streams.insert(
             local_id,
             MaybeOpenStream::HalfOpen(HalfOpenStream {
                 socket: self.clone(),
@@ -112,6 +112,11 @@ impl UdxSocket {
                 rx_messages: vec![],
             }),
         );
+        if replaced.is_some() {
+            warn!(local_id, "create_stream replaced an existing stream with the same local id");
+        } else {
+            debug!(local_id, "create_stream");
+        }
         Ok(HalfOpenStreamHandle {
             socket: self.clone(),
             local_id,
@@ -258,6 +263,13 @@ struct HalfOpenStream {
 impl HalfOpenStream {
     fn connect(&self, dest: SocketAddr, remote_id: u32) -> io::Result<(UdxStream, StreamHandle)> {
         let inner = self.socket.0.lock("DisconnectedStream::connect");
+        debug!(
+            local_id = self.local_id,
+            %dest,
+            remote_id,
+            buffered_packets = self.rx_messages.len(),
+            "half-open stream connect"
+        );
         let (recv_tx, recv_rx) = mpsc::unbounded_channel();
         let stream = UdxStream::connect(
             recv_rx,
@@ -427,6 +439,7 @@ impl UdxSocketInner {
                     Poll::Ready(None) => unreachable!(),
                     Poll::Ready(Some(event)) => match event {
                         EventOutgoing::StreamDropped(local_id) => {
+                            debug!(local_id, "stream dropped");
                             let _ = self.streams.remove(&local_id);
                         }
                         EventOutgoing::TransmitDgram(dgram) => {
@@ -570,6 +583,13 @@ impl UdxSocketInner {
             }
             None => {
                 // received packet for nonexisting stream.
+                debug!(
+                    stream_id,
+                    from = %meta.addr,
+                    typ = header.typ,
+                    seq = header.seq,
+                    "packet for unknown stream, handing it back to the socket's owner"
+                );
                 return Err(data);
             }
         }
