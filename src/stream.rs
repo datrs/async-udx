@@ -385,17 +385,16 @@ impl UdxStreamInner {
                 if packet.waiting.load(Ordering::SeqCst) {
                     continue;
                 }
-                let may_retransmit = packet.transmits.fetch_update(
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                    |transmits| {
-                        if transmits > UDX_MAX_TRANSMITS as usize {
-                            None
-                        } else {
-                            Some(transmits + 1)
-                        }
-                    },
-                );
+                let may_retransmit =
+                    packet
+                        .transmits
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |transmits| {
+                            if transmits > UDX_MAX_TRANSMITS as usize {
+                                None
+                            } else {
+                                Some(transmits + 1)
+                            }
+                        });
                 if may_retransmit.is_err() {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
@@ -828,6 +827,6 @@ impl AsyncRead for UdxStreamInner {
 impl Debug for UdxStream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let inner = self.0.lock("UdxStream::debug");
-        write!(f, "{:#?}", &*inner)
+        write!(f, "{:#?}", *inner)
     }
 }

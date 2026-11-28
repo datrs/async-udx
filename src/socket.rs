@@ -19,13 +19,15 @@ use std::time::Duration;
 use std::time::Instant;
 use tokio::sync::mpsc::{self, UnboundedReceiver as Receiver, UnboundedSender as Sender};
 use tokio::time::Sleep;
-use tracing::{debug, trace};
+use tracing::{debug, trace, warn};
 
+use crate::constants::UDX_DEFAULT_TTL;
 use crate::constants::UDX_HEADER_SIZE;
 use crate::constants::UDX_MTU;
 use crate::mutex::Mutex;
 use crate::packet::{Dgram, Header, IncomingPacket, PacketSet};
 use crate::stream::UdxStream;
+use crate::transport::Transport;
 use crate::udp::{BATCH_SIZE, RecvMeta, Transmit, UdpSocket, UdpState};
 
 const MAX_LOOP: usize = 60;
@@ -74,7 +76,19 @@ impl UdxSocket {
     /// look like `127.0.0.1:8080` which creates a socket on port `8080`. To connect to any random
     /// port pass `:0` as the port.
     pub fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<Self> {
-        let inner = UdxSocketInner::bind(addr)?;
+        Ok(Self::spawn_driving(UdxSocketInner::bind(addr)?))
+    }
+
+    /// Run udx over a [`Transport`] of your own rather than a kernel UDP socket.
+    ///
+    /// Everything above this point is unchanged: the socket, its streams, congestion
+    /// control and retransmission all behave exactly as they do on a real socket. Only
+    /// where the datagrams go is different.
+    pub fn with_transport(transport: impl Transport) -> Self {
+        Self::spawn_driving(UdxSocketInner::with_transport(Box::new(transport)))
+    }
+
+    fn spawn_driving(inner: UdxSocketInner) -> Self {
         let socket = Self(Arc::new(Mutex::new(inner)));
         let driver = SocketDriver(socket.clone());
         tokio::spawn(async {
@@ -82,7 +96,7 @@ impl UdxSocket {
                 tracing::error!("Socket I/O error: {}", e);
             }
         });
-        Ok(socket)
+        socket
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -90,7 +104,7 @@ impl UdxSocket {
     }
 
     pub fn create_stream(&self, local_id: u32) -> io::Result<HalfOpenStreamHandle> {
-        self.0.lock("UdxSocket::make_stream").streams.insert(
+        let replaced = self.0.lock("UdxSocket::make_stream").streams.insert(
             local_id,
             MaybeOpenStream::HalfOpen(HalfOpenStream {
                 socket: self.clone(),
@@ -98,6 +112,11 @@ impl UdxSocket {
                 rx_messages: vec![],
             }),
         );
+        if replaced.is_some() {
+            warn!(local_id, "create_stream replaced an existing stream with the same local id");
+        } else {
+            debug!(local_id, "create_stream");
+        }
         Ok(HalfOpenStreamHandle {
             socket: self.clone(),
             local_id,
@@ -119,7 +138,15 @@ impl UdxSocket {
     }
 
     pub fn send(&self, dest: SocketAddr, buf: &[u8]) {
-        let dgram = Dgram::new(dest, buf.to_vec());
+        self.send_with_ttl(dest, buf, UDX_DEFAULT_TTL)
+    }
+
+    /// Send a datagram with an explicit hop budget.
+    ///
+    /// See [`Dgram::with_ttl`]. Holepunching uses a low TTL to open a local NAT binding
+    /// without the packet reaching the peer.
+    pub fn send_with_ttl(&self, dest: SocketAddr, buf: &[u8], ttl: u8) {
+        let dgram = Dgram::new(dest, buf.to_vec()).with_ttl(ttl);
         let ev = EventOutgoing::TransmitDgram(dgram);
         self.0.lock("UdxSocket::send").send_tx.send(ev).unwrap();
     }
@@ -236,6 +263,13 @@ struct HalfOpenStream {
 impl HalfOpenStream {
     fn connect(&self, dest: SocketAddr, remote_id: u32) -> io::Result<(UdxStream, StreamHandle)> {
         let inner = self.socket.0.lock("DisconnectedStream::connect");
+        debug!(
+            local_id = self.local_id,
+            %dest,
+            remote_id,
+            buffered_packets = self.rx_messages.len(),
+            "half-open stream connect"
+        );
         let (recv_tx, recv_rx) = mpsc::unbounded_channel();
         let stream = UdxStream::connect(
             recv_rx,
@@ -258,7 +292,7 @@ enum MaybeOpenStream {
 }
 
 pub struct UdxSocketInner {
-    socket: UdpSocket,
+    socket: Box<dyn Transport>,
     send_rx: Receiver<EventOutgoing>,
     send_tx: Sender<EventOutgoing>,
     streams: HashMap<u32, MaybeOpenStream>,
@@ -333,16 +367,22 @@ impl SocketStats {
 impl UdxSocketInner {
     pub fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<Self> {
         let socket = std::net::UdpSocket::bind(addr)?;
-        let socket = UdpSocket::from_std(socket)?;
+        Ok(Self::with_transport(Box::new(UdpSocket::from_std(socket)?)))
+    }
+
+    pub fn with_transport(socket: Box<dyn Transport>) -> Self {
         let (send_tx, send_rx) = mpsc::unbounded_channel();
         let recv_buf = vec![0; UDX_MTU * BATCH_SIZE];
-        Ok(Self {
+        Self {
+            // Batching is sized by what the transport says it can do, not by what the
+            // platform can do, so a transport that is not a kernel socket is not handed
+            // GSO transmits it would have to take apart again.
+            udp_state: Arc::new(socket.udp_state()),
             socket,
             send_rx,
             send_tx,
             streams: HashMap::new(),
             recv_buf: Some(recv_buf.into()),
-            udp_state: Arc::new(UdpState::new()),
             outgoing_transmits: VecDeque::with_capacity(BATCH_SIZE),
             outgoing_packet_sets: VecDeque::with_capacity(BATCH_SIZE),
             stats: SocketStats::default(),
@@ -351,7 +391,7 @@ impl UdxSocketInner {
             send_overflow_timer: None,
             recv_waker: None,
             recv_dgrams: VecDeque::new(),
-        })
+        }
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -399,6 +439,7 @@ impl UdxSocketInner {
                     Poll::Ready(None) => unreachable!(),
                     Poll::Ready(Some(event)) => match event {
                         EventOutgoing::StreamDropped(local_id) => {
+                            debug!(local_id, "stream dropped");
                             let _ = self.streams.remove(&local_id);
                         }
                         EventOutgoing::TransmitDgram(dgram) => {
@@ -542,6 +583,13 @@ impl UdxSocketInner {
             }
             None => {
                 // received packet for nonexisting stream.
+                debug!(
+                    stream_id,
+                    from = %meta.addr,
+                    typ = header.typ,
+                    seq = header.seq,
+                    "packet for unknown stream, handing it back to the socket's owner"
+                );
                 return Err(data);
             }
         }
