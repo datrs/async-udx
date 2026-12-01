@@ -256,6 +256,41 @@ impl HalfOpenStreamHandle {
     }
 }
 
+/// A handle dropped without [`HalfOpenStreamHandle::connect`] takes its stream with it.
+///
+/// Without this the half-open stream stays in the socket's stream map forever. That map entry
+/// holds a clone of the socket, so the socket can never close, and a non-empty map also keeps
+/// the driver running. Every connection attempt that never got far enough to connect, such as
+/// a handshake with no reply, would leak a whole socket.
+impl Drop for HalfOpenStreamHandle {
+    fn drop(&mut self) {
+        let mut inner = self.socket.0.lock("HalfOpenStreamHandle::drop");
+        // `connect` consumes the handle, so this also runs after a successful connect, by
+        // which point the entry is `Open` and belongs to the stream.
+        if !matches!(
+            inner.streams.get(&self.local_id),
+            Some(MaybeOpenStream::HalfOpen(_))
+        ) {
+            return;
+        }
+        let abandoned = inner.streams.remove(&self.local_id);
+        let now_unused = inner.streams.is_empty();
+        let drive_waker = now_unused.then(|| inner.drive_waker.take()).flatten();
+        // Release the lock before the entry goes: dropping it drops a socket clone, and
+        // `UdxSocket::drop` may need this same lock.
+        drop(inner);
+        drop(abandoned);
+        debug!(
+            local_id = self.local_id,
+            "half-open stream dropped without connecting"
+        );
+        // The driver may be parked waiting for its last stream to go.
+        if let Some(waker) = drive_waker {
+            waker.wake();
+        }
+    }
+}
+
 #[derive(Debug)]
 struct HalfOpenStream {
     socket: UdxSocket,
