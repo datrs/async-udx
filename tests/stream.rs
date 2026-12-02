@@ -175,8 +175,7 @@ async fn a_half_open_stream_learns_its_first_sender() -> io::Result<()> {
     let half_open = server_socket.create_stream(server_id)?;
 
     let waiting =
-        std::future::poll_fn(|cx| std::task::Poll::Ready(half_open.poll_first_packet_from(cx)))
-            .await;
+        std::future::poll_fn(|cx| std::task::Poll::Ready(half_open.poll_first_packet(cx))).await;
     assert!(waiting.is_pending(), "nothing has arrived yet");
 
     let mut client_stream =
@@ -191,11 +190,12 @@ async fn a_half_open_stream_learns_its_first_sender() -> io::Result<()> {
         () = tokio::time::sleep(Duration::from_millis(500)) => {
             panic!("the client's packet never woke the waiting server")
         }
-        sender = std::future::poll_fn(|cx| half_open.poll_first_packet_from(cx)) => sender?,
+        first = std::future::poll_fn(|cx| half_open.poll_first_packet(cx)) => first?,
     };
-    assert_eq!(first_sender, client_socket.local_addr()?);
+    assert_eq!(first_sender.from, client_socket.local_addr()?);
+    assert_eq!(first_sender.arrived_on, server_socket.id());
 
-    let mut server_stream = half_open.connect(first_sender, client_id)?;
+    let mut server_stream = half_open.connect(first_sender.from, client_id)?;
     client_stream.write_all(b" and after").await?;
     let mut read = vec![0u8; b"before and after".len()];
     server_stream.read_exact(&mut read).await?;
@@ -208,15 +208,88 @@ async fn a_half_open_stream_learns_its_first_sender() -> io::Result<()> {
     Ok(())
 }
 
-/// Once another stream takes its local id, a half-open stream has no first sender to report.
+/// Once its stream has connected through another handle with the same local id, a handle has
+/// no half-open stream left to report on.
 #[tokio::test]
-async fn a_replaced_half_open_stream_reports_an_error() -> io::Result<()> {
+async fn a_half_open_stream_connected_elsewhere_reports_an_error() -> io::Result<()> {
     let socket = UdxSocket::bind("127.0.0.1:0")?;
-    let replaced = socket.create_stream(5)?;
-    let _replacement = socket.connect("127.0.0.1:9".parse().unwrap(), 5, 6)?;
+    let stale = socket.create_stream(5)?;
+    let other = socket.create_stream(5)?;
+    let _connected = other.connect("127.0.0.1:9".parse().unwrap(), 6)?;
     let polled =
-        std::future::poll_fn(|cx| std::task::Poll::Ready(replaced.poll_first_packet_from(cx)))
-            .await;
+        std::future::poll_fn(|cx| std::task::Poll::Ready(stale.poll_first_packet(cx))).await;
     assert!(matches!(polled, std::task::Poll::Ready(Err(_))));
+    Ok(())
+}
+
+/// Sockets that share half-open streams find each other's: a stream waiting on one hears a
+/// packet that arrives on the other, says which socket it came in on, and connects there.
+/// A holepunching server needs this, as JS's gets it from libudx's one stream table per udx
+/// instance: it waits on a socket of its own, and a client may still reach its main socket.
+#[tokio::test]
+async fn a_half_open_stream_hears_its_first_packet_on_another_socket_of_its_group() -> io::Result<()>
+{
+    let (server_id, client_id) = (66, 77);
+    let main = UdxSocket::bind("127.0.0.1:0")?;
+    let pooled = UdxSocket::bind("127.0.0.1:0")?;
+    pooled.share_streams_with(&main);
+    let half_open = pooled.create_stream(server_id)?;
+
+    let client_socket = UdxSocket::bind("127.0.0.1:0")?;
+    let mut client_stream = client_socket.connect(main.local_addr()?, client_id, server_id)?;
+    client_stream.write_all(b"to the main socket").await?;
+
+    let first = tokio::select! {
+        biased;
+        () = tokio::time::sleep(Duration::from_millis(500)) => {
+            panic!("a packet on the main socket never reached the pooled socket's stream")
+        }
+        first = std::future::poll_fn(|cx| half_open.poll_first_packet(cx)) => first?,
+    };
+    assert_eq!(first.from, client_socket.local_addr()?);
+    assert_eq!(first.arrived_on, main.id(), "arrived on the main socket");
+
+    let mut server_stream = half_open.connect_on(&main, first.from, client_id)?;
+    let mut read = vec![0u8; b"to the main socket".len()];
+    server_stream.read_exact(&mut read).await?;
+    assert_eq!(read, b"to the main socket");
+    server_stream.write_all(b"from the main socket").await?;
+    let mut reply = vec![0u8; b"from the main socket".len()];
+    client_stream.read_exact(&mut reply).await?;
+    assert_eq!(reply, b"from the main socket");
+    Ok(())
+}
+
+/// Without sharing, a socket's half-open streams are its own: a packet for one arriving on
+/// another socket goes to that socket's owner as an unknown datagram.
+#[tokio::test]
+async fn without_sharing_a_half_open_stream_does_not_hear_another_socket() -> io::Result<()> {
+    let main = UdxSocket::bind("127.0.0.1:0")?;
+    let pooled = UdxSocket::bind("127.0.0.1:0")?;
+    let half_open = pooled.create_stream(66)?;
+    let client_socket = UdxSocket::bind("127.0.0.1:0")?;
+    let mut client_stream = client_socket.connect(main.local_addr()?, 77, 66)?;
+    client_stream.write_all(b"to the main socket").await?;
+
+    let (from, _) = tokio::time::timeout(Duration::from_secs(1), main.recv()).await??;
+    assert_eq!(
+        from,
+        client_socket.local_addr()?,
+        "handed to the main socket's owner"
+    );
+    let polled =
+        std::future::poll_fn(|cx| std::task::Poll::Ready(half_open.poll_first_packet(cx))).await;
+    assert!(polled.is_pending());
+    Ok(())
+}
+
+/// A stream connects only on a socket it shares half-open streams with.
+#[tokio::test]
+async fn connecting_on_a_socket_outside_the_group_is_refused() -> io::Result<()> {
+    let socket = UdxSocket::bind("127.0.0.1:0")?;
+    let stranger = UdxSocket::bind("127.0.0.1:0")?;
+    let half_open = socket.create_stream(5)?;
+    let refused = half_open.connect_on(&stranger, "127.0.0.1:9".parse().unwrap(), 6);
+    assert!(matches!(refused, Err(e) if e.kind() == io::ErrorKind::InvalidInput));
     Ok(())
 }

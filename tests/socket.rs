@@ -49,6 +49,26 @@ async fn a_half_open_stream_dropped_unconnected_frees_its_socket() -> io::Result
     Ok(())
 }
 
+/// The same for a stream waiting in a table shared with another socket, which outlives
+/// the socket the stream was created on.
+#[tokio::test]
+async fn a_shared_half_open_stream_dropped_unconnected_frees_its_socket() -> io::Result<()> {
+    let main = UdxSocket::bind("127.0.0.1:0")?;
+    let pooled = UdxSocket::bind("127.0.0.1:0")?;
+    pooled.share_streams_with(&main);
+    let addr = pooled.local_addr()?;
+    let half_open = pooled.create_stream(1)?;
+    drop(half_open);
+    drop(pooled);
+
+    assert!(
+        port_freed(addr).await,
+        "an abandoned shared half-open stream kept {addr} bound"
+    );
+    drop(main);
+    Ok(())
+}
+
 /// Whether `addr` can be bound again within a short while. The socket's driver runs on its
 /// own task, so closing is not instant.
 async fn port_freed(addr: std::net::SocketAddr) -> bool {
