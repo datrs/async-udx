@@ -161,3 +161,62 @@ async fn test_halfopen_streams() -> io::Result<()> {
     assert_eq!(&buf, b"AAABBBCCC");
     Ok(())
 }
+
+/// A side that does not know the other's address can wait for its first packet and connect
+/// to wherever that came from, and still reads everything sent before it connected. This is
+/// how a holepunching server finds the client: libudx gives JS the same through a stream's
+/// `firewall` hook.
+#[tokio::test]
+async fn a_half_open_stream_learns_its_first_sender() -> io::Result<()> {
+    let server_id = 66;
+    let client_id = 77;
+    let server_socket = UdxSocket::bind("127.0.0.1:0")?;
+    let client_socket = UdxSocket::bind("127.0.0.1:0")?;
+    let half_open = server_socket.create_stream(server_id)?;
+
+    let waiting =
+        std::future::poll_fn(|cx| std::task::Poll::Ready(half_open.poll_first_packet_from(cx)))
+            .await;
+    assert!(waiting.is_pending(), "nothing has arrived yet");
+
+    let mut client_stream =
+        client_socket.connect(server_socket.local_addr()?, client_id, server_id)?;
+    client_stream.write_all(b"before").await?;
+
+    // The deadline checked first: `timeout`, or an unbiased `select!`, polls the waiting
+    // future again when the deadline wakes the task, which would hide a missing wake-up
+    // behind a delay.
+    let first_sender = tokio::select! {
+        biased;
+        () = tokio::time::sleep(Duration::from_millis(500)) => {
+            panic!("the client's packet never woke the waiting server")
+        }
+        sender = std::future::poll_fn(|cx| half_open.poll_first_packet_from(cx)) => sender?,
+    };
+    assert_eq!(first_sender, client_socket.local_addr()?);
+
+    let mut server_stream = half_open.connect(first_sender, client_id)?;
+    client_stream.write_all(b" and after").await?;
+    let mut read = vec![0u8; b"before and after".len()];
+    server_stream.read_exact(&mut read).await?;
+    assert_eq!(read, b"before and after");
+
+    server_stream.write_all(b"reply").await?;
+    let mut reply = vec![0u8; 5];
+    client_stream.read_exact(&mut reply).await?;
+    assert_eq!(reply, b"reply");
+    Ok(())
+}
+
+/// Once another stream takes its local id, a half-open stream has no first sender to report.
+#[tokio::test]
+async fn a_replaced_half_open_stream_reports_an_error() -> io::Result<()> {
+    let socket = UdxSocket::bind("127.0.0.1:0")?;
+    let replaced = socket.create_stream(5)?;
+    let _replacement = socket.connect("127.0.0.1:9".parse().unwrap(), 5, 6)?;
+    let polled =
+        std::future::poll_fn(|cx| std::task::Poll::Ready(replaced.poll_first_packet_from(cx)))
+            .await;
+    assert!(matches!(polled, std::task::Poll::Ready(Err(_))));
+    Ok(())
+}

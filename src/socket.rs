@@ -110,6 +110,7 @@ impl UdxSocket {
                 socket: self.clone(),
                 local_id,
                 rx_messages: vec![],
+                first_packet_waker: None,
             }),
         );
         if replaced.is_some() {
@@ -230,6 +231,36 @@ pub struct HalfOpenStreamHandle {
 }
 
 impl HalfOpenStreamHandle {
+    /// Where the first packet for this stream came from, once one has arrived.
+    ///
+    /// Packets that arrive before [`Self::connect`] are kept and replayed into the stream when
+    /// it connects. This says who sent the first of them, so that a side that does not know
+    /// the other's address yet can connect to wherever its traffic comes from. Holepunching
+    /// needs that: the server learns the client's real address from the client's first
+    /// packet. libudx gives JS the same through the stream's `firewall` hook.
+    ///
+    /// An error if the stream is no longer half-open, which only happens if another stream
+    /// was created with the same local id and replaced it.
+    pub fn poll_first_packet_from(&self, cx: &mut Context<'_>) -> Poll<io::Result<SocketAddr>> {
+        let mut inner = self
+            .socket
+            .0
+            .lock("HalfOpenStreamHandle::poll_first_packet_from");
+        let Some(MaybeOpenStream::HalfOpen(ds)) = inner.streams.get_mut(&self.local_id) else {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("stream {} is no longer half-open", self.local_id),
+            )));
+        };
+        match ds.rx_messages.first() {
+            Some(EventIncoming::Packet(packet)) => Poll::Ready(Ok(packet.from)),
+            None => {
+                ds.first_packet_waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+
     pub fn connect(self, dest: SocketAddr, remote_id: u32) -> io::Result<UdxStream> {
         let Some(MaybeOpenStream::HalfOpen(ds)) = self
             .socket
@@ -296,6 +327,8 @@ struct HalfOpenStream {
     socket: UdxSocket,
     local_id: u32,
     rx_messages: Vec<EventIncoming>,
+    /// Whoever is waiting in [`HalfOpenStreamHandle::poll_first_packet_from`].
+    first_packet_waker: Option<Waker>,
 }
 
 impl HalfOpenStream {
@@ -616,6 +649,9 @@ impl UdxSocketInner {
                     }
                     MaybeOpenStream::HalfOpen(ds) => {
                         ds.rx_messages.push(event);
+                        if let Some(waker) = ds.first_packet_waker.take() {
+                            waker.wake();
+                        }
                     }
                 }
             }
