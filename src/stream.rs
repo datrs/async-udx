@@ -91,6 +91,16 @@ impl Future for StreamDriver {
             stream.drive_waker = None;
         }
 
+        let should_continue = match stream.poll_drive(cx) {
+            Ok(should_continue) => should_continue,
+            Err(err) => {
+                stream.fail(err);
+                true
+            }
+        };
+
+        // Checked after driving, so a stream that has just sent its last packet, or had its
+        // last one acked, ends now instead of at its next timer.
         if stream.closed_and_drained() {
             if let Some(tx) = stream.on_close.take() {
                 tx.send(()).ok();
@@ -101,15 +111,6 @@ impl Future for StreamDriver {
             return Poll::Ready(());
         }
 
-        let should_continue = stream.poll_drive(cx);
-
-        let should_continue = match should_continue {
-            Ok(should_continue) => should_continue,
-            Err(err) => {
-                stream.terminate(err);
-                true
-            }
-        };
         if should_continue {
             drop(stream);
             cx.waker().wake_by_ref();
@@ -347,7 +348,13 @@ impl UdxStreamInner {
 
     // fn close(&mut self, reason: CloseReason) {}
 
+    /// End the stream with `error`, sending the remote one end packet. Only the first call
+    /// counts: the first error is why the stream ended, and readers and writers should see
+    /// that, not a later one such as the driver's own handle being dropped.
     fn terminate(&mut self, error: impl Into<UdxError>) {
+        if self.error.is_some() {
+            return;
+        }
         self.error = Some(error.into());
         self.state.close_local();
         self.send_state_packet();
@@ -359,6 +366,16 @@ impl UdxStreamInner {
             waker.wake();
         }
         self.wake_driver();
+    }
+
+    /// End the stream on a failure it cannot recover from, such as its retransmits running out.
+    /// Its unacked data will never be delivered, so it is dropped: kept, the stream would never
+    /// count as drained, and would keep retransmitting it (and failing again) on every poll.
+    fn fail(&mut self, error: impl Into<UdxError>) {
+        self.outgoing.clear();
+        self.send_queue.clear();
+        self.inflight = 0;
+        self.terminate(error);
     }
 
     fn closed_and_drained(&self) -> bool {
