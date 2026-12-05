@@ -329,7 +329,7 @@ impl HalfOpenStreamHandle {
     ///
     /// An error if the stream is no longer half-open, which only happens if another stream
     /// was created with the same local id and replaced it.
-    pub fn poll_first_packet(&self, cx: &mut Context<'_>) -> Poll<io::Result<FirstPacket>> {
+    pub fn poll_first_packet(&self, cx: &Context<'_>) -> Poll<io::Result<FirstPacket>> {
         let table = self.table();
         let mut streams = table.0.lock("HalfOpenStreamHandle::poll_first_packet");
         let Some(ds) = streams.get_mut(&self.local_id) else {

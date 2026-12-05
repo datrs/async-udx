@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Breaking: `HalfOpenStreamHandle::poll_first_packet` takes `cx: &Context` instead of
+  `&mut Context`; it only registers the waker. Callers holding a `&mut Context` pass it unchanged.
+- Clippy now lints the public API too (`avoid-breaking-exported-api = false` in `.clippy.toml`).
+
 ### Removed
 
 
