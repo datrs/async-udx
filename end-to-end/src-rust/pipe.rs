@@ -4,11 +4,11 @@ use udx::UdxSocket;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let _subscriber = tracing_subscriber::fmt()
+    tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_writer(std::io::stderr)
         .init();
-    let socket = UdxSocket::bind("127.0.0.1:0").await?;
+    let socket = UdxSocket::bind("127.0.0.1:0")?;
     let local_port = socket.local_addr()?.port();
     println!("{}", local_port);
     eprintln!("listening on localhost:{local_port}");
