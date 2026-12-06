@@ -11,8 +11,8 @@ use std::{
 
 use tokio::io::unix::AsyncFd;
 
-use super::{cmsg, log_sendmsg_error, RecvMeta, UdpState, IO_ERROR_LOG_INTERVAL};
 use super::{EcnCodepoint, Transmit};
+use super::{IO_ERROR_LOG_INTERVAL, RecvMeta, UdpState, cmsg, log_sendmsg_error};
 
 #[cfg(target_os = "freebsd")]
 type IpTosTy = libc::c_uchar;
@@ -465,8 +465,8 @@ fn prepare_msg(
         gso::set_segment_size(&mut encoder, segment_size as u16);
     }
 
-    if let Some(ip) = &transmit.src_ip {
-        if cfg!(target_os = "linux") {
+    if let Some(ip) = &transmit.src_ip
+        && cfg!(target_os = "linux") {
             match ip {
                 IpAddr::V4(v4) => {
                     let pktinfo = libc::in_pktinfo {
@@ -489,7 +489,6 @@ fn prepare_msg(
                 }
             }
         }
-    }
 
     encoder.finish();
 }

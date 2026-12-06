@@ -7,7 +7,7 @@ use std::{
 
 use tokio::io::ReadBuf;
 
-use super::{log_sendmsg_error, RecvMeta, Transmit, UdpState, IO_ERROR_LOG_INTERVAL};
+use super::{IO_ERROR_LOG_INTERVAL, RecvMeta, Transmit, UdpState, log_sendmsg_error};
 
 /// Tokio-compatible UDP socket with some useful specializations.
 ///

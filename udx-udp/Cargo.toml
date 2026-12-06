@@ -7,7 +7,7 @@ description = "UDP sockets with ECN information for the QUIC transport protocol"
 keywords = ["quic"]
 categories = ["network-programming", "asynchronous"]
 workspace = ".."
-edition = "2018"
+edition = "2024"
 
 [package.metadata.docs.rs]
 all-features = true

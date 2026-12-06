@@ -20,10 +20,12 @@ impl<'a> Encoder<'a> {
     ///   can be safely written
     /// - The `Encoder` must be dropped before `hdr` is passed to a system call, and must not be leaked.
     pub unsafe fn new(hdr: &'a mut libc::msghdr) -> Self {
-        Self {
-            cmsg: libc::CMSG_FIRSTHDR(hdr).as_mut(),
-            hdr,
-            len: 0,
+        unsafe {
+            Self {
+                cmsg: libc::CMSG_FIRSTHDR(hdr).as_mut(),
+                hdr,
+                len: 0,
+            }
         }
     }
 
@@ -70,12 +72,14 @@ impl<'a> Drop for Encoder<'a> {
 ///
 /// `cmsg` must refer to a cmsg containing a payload of type `T`
 pub unsafe fn decode<T: Copy>(cmsg: &libc::cmsghdr) -> T {
-    assert!(mem::align_of::<T>() <= mem::align_of::<libc::cmsghdr>());
-    debug_assert_eq!(
-        cmsg.cmsg_len,
-        libc::CMSG_LEN(mem::size_of::<T>() as _) as usize
-    );
-    ptr::read(libc::CMSG_DATA(cmsg) as *const T)
+    unsafe {
+        assert!(mem::align_of::<T>() <= mem::align_of::<libc::cmsghdr>());
+        debug_assert_eq!(
+            cmsg.cmsg_len,
+            libc::CMSG_LEN(mem::size_of::<T>() as _) as usize
+        );
+        ptr::read(libc::CMSG_DATA(cmsg) as *const T)
+    }
 }
 
 pub struct Iter<'a> {
@@ -90,9 +94,11 @@ impl<'a> Iter<'a> {
     /// lifetime of the constructed `Iter` and contains a buffer of cmsgs, i.e. is aligned for
     /// `cmsghdr`, is fully initialized, and has correct internal links.
     pub unsafe fn new(hdr: &'a libc::msghdr) -> Self {
-        Self {
-            hdr,
-            cmsg: libc::CMSG_FIRSTHDR(hdr).as_ref(),
+        unsafe {
+            Self {
+                hdr,
+                cmsg: libc::CMSG_FIRSTHDR(hdr).as_ref(),
+            }
         }
     }
 }
