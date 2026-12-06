@@ -11,11 +11,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `HalfOpenStreamHandle::poll_first_packet` resolves to the first packet a stream that is not
+  connected yet received (`FirstPacket`: who sent it, and which socket it arrived on). A
+  holepunching server learns the client's real address this way, as JS does through libudx's
+  stream firewall hook.
+- `UdxSocket::share_streams_with` puts two sockets' half-open streams in one table, so a packet
+  arriving on either finds a stream created on either, as libudx's sockets share one.
+  `HalfOpenStreamHandle::connect_on` connects a stream on the socket its first packet arrived
+  on. Every socket has an id (`UdxSocket::id`, `UdxSocketId`).
+- The README's examples run as doctests.
+
 ### Changed
 
-- Breaking: `HalfOpenStreamHandle::poll_first_packet` takes `cx: &Context` instead of
-  `&mut Context`; it only registers the waker. Callers holding a `&mut Context` pass it unchanged.
 - Clippy now lints the public API too (`avoid-breaking-exported-api = false` in `.clippy.toml`).
+
+### Fixed
+
+- A lost packet no longer waits for the retransmit timeout (at least 1 s), which then resent
+  everything in flight. Three duplicate acks retransmit it at once (fast retransmit and NewReno
+  recovery, RFC 5681 and 6582), and a loss probe (after RFC 8985) covers losses nothing follows,
+  such as the tail of a burst. The congestion window halves into a real slow-start threshold
+  (it was a constant). 32 MB over loopback went from 31 to about 440 MB/s in a release build.
+- RTT samples came only from retransmitted packets, a sub-millisecond RTT counted as no sample,
+  and send times were stamped after their ack could already arrive.
+- A stream whose retransmits ran out busy-looped, queueing end packets without bound (a seeder
+  whose peer vanished grew to 14 GB). It now drops its unacked data, sends one end packet and
+  ends, and the writer sees the first error rather than a reset. A stream ends once its last
+  packet goes out instead of at its next timer.
+- A half-open stream dropped without connecting kept its socket open forever. Dropping its
+  `HalfOpenStreamHandle` now frees it.
 
 ### Removed
 

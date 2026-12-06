@@ -11,9 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The README's example runs as a doctest.
+
 ### Changed
 
 ### Removed
+
+- The `error!` log of every failed `sendmmsg`, with its whole batch of transmits, which flooded
+  the log ahead of the rate-limited warning that stays. Also leftover commented-out debug lines.
 
 
 
