@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Edition 2024, so building it needs Rust 1.85 or later.
+
 ### Removed
 
 - The `error!` log of every failed `sendmmsg`, with its whole batch of transmits, which flooded

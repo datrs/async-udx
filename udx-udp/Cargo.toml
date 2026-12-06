@@ -23,4 +23,4 @@ tokio = { version = "1.0.1", features = ["net"] }
 
 [dev-dependencies]
 # The README's example, run as a doctest.
-tokio = { version = "1.0.1", features = ["macros", "rt"] }
+tokio = { version = "1.0.1", features = ["macros", "rt-multi-thread"] }
