@@ -223,10 +223,9 @@ impl UdxSocket {
         self.send_with_ttl(dest, buf, UDX_DEFAULT_TTL)
     }
 
-    /// Send a datagram with an explicit hop budget.
-    ///
-    /// See [`Dgram::with_ttl`]. Holepunching uses a low TTL to open a local NAT binding
-    /// without the packet reaching the peer.
+    /// Send a datagram with a hop budget other than [`send`](Self::send)'s 64: the IPv4 TTL or
+    /// IPv6 hop limit. Holepunching uses a low TTL to open a local NAT binding without the
+    /// packet reaching the peer.
     pub fn send_with_ttl(&self, dest: SocketAddr, buf: &[u8], ttl: u8) {
         let dgram = Dgram::new(dest, buf.to_vec()).with_ttl(ttl);
         let ev = EventOutgoing::TransmitDgram(dgram);

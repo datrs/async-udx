@@ -2,7 +2,7 @@
 name = "udx-udp"
 version = "0.3.0"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/quinn-rs/quinn"
+repository = "https://github.com/datrs/async-udx"
 description = "UDP sockets with ECN information for the QUIC transport protocol"
 keywords = ["quic"]
 categories = ["network-programming", "asynchronous"]
