@@ -19,3 +19,8 @@ pub use transport::Transport;
 pub mod udp {
     pub use udx_udp::*;
 }
+
+/// The README's examples, compiled and run as doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
