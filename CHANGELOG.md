@@ -11,6 +11,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+### Changed
+
+### Fixed
+
+### Removed
+
+
+
+## [0.3.2] - 2026-12-17
+
+### Added
+
 - Selective acks: when packets are missing, acks now also say which later ones arrived, as libudx's do.
   Without them a JS peer waits for a timeout, at least a second, and then sends everything in flight
   again.
@@ -106,7 +118,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 
 <!-- next-url -->
-[Unreleased]: https://github.com/datrs/async-udx/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/datrs/async-udx/compare/v0.3.2...HEAD
+[0.3.2]: https://github.com/datrs/async-udx/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/datrs/async-udx/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/datrs/async-udx/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/datrs/async-udx/compare/v0.1.0...v0.2.0
