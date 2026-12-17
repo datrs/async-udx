@@ -24,7 +24,7 @@ use tracing::{debug, trace, warn};
 
 use crate::constants::UDX_DEFAULT_TTL;
 use crate::constants::UDX_HEADER_SIZE;
-use crate::constants::UDX_MTU;
+use crate::constants::UDX_MAX_RECEIVED_PACKET_SIZE;
 use crate::mutex::Mutex;
 use crate::packet::{Dgram, Header, IncomingPacket, PacketSet};
 use crate::stream::UdxStream;
@@ -542,7 +542,7 @@ impl UdxSocketInner {
 
     pub fn with_transport(socket: Box<dyn Transport>) -> Self {
         let (send_tx, send_rx) = mpsc::unbounded_channel();
-        let recv_buf = vec![0; UDX_MTU * BATCH_SIZE];
+        let recv_buf = vec![0; UDX_MAX_RECEIVED_PACKET_SIZE * BATCH_SIZE];
         Self {
             // Batching is sized by what the transport says it can do, not by what the
             // platform can do, so a transport that is not a kernel socket is not handed

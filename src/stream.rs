@@ -765,11 +765,10 @@ impl UdxStreamInner {
         packet.skip.store(true, Ordering::SeqCst);
     }
 
-    fn handle_incoming_sacks(&mut self, packet: &IncomingPacket) {
+    fn handle_incoming_sacks(&mut self, buf: &[u8]) {
         // TODO
         // let mut n = 0;
         let mut i = 0;
-        let buf = &packet.buf[..];
         while i + 8 < buf.len() {
             let start = read_u32_le(&buf[i..(i + 4)]);
             i += 4;
@@ -785,7 +784,7 @@ impl UdxStreamInner {
     }
 
     // fn process_packet
-    fn handle_incoming(&mut self, packet: IncomingPacket) {
+    fn handle_incoming(&mut self, mut packet: IncomingPacket) {
         trace!(
             lid = self.local_id,
             rid = self.remote_id,
@@ -813,8 +812,20 @@ impl UdxStreamInner {
         // TODO: Support relay
         // if (stream->relay_to) return relay_packet(stream, buf, buf_len, type, seq, ack);
 
+        // Between the header and the data are selective acks, or the padding libudx probes for a
+        // larger packet size with. A packet with only selective acks may not say how long they are.
+        let data_offset = packet.header.data_offset;
+        if data_offset > packet.buf.len() {
+            return;
+        }
+        let before_data = packet.buf.split_to(data_offset);
         if packet.has_type(UDX_HEADER_SACK) {
-            self.handle_incoming_sacks(&packet);
+            let sacks = if data_offset > 0 {
+                before_data
+            } else {
+                packet.buf.clone()
+            };
+            self.handle_incoming_sacks(&sacks);
         }
 
         // done with header processing.

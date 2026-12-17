@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Data from JS is no longer corrupted once a stream is busy. JS (libudx) then probes for a larger
+  packet size, up to 1500 bytes. Packets over 1400 were cut short, and the padding of its probes was
+  taken for data. So was anything between a packet's header and its data.
+
 ### Removed
 
 

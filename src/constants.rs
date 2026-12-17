@@ -21,7 +21,10 @@ pub const UDX_VERSION: u8 = 1;
 pub const UDX_DEFAULT_TTL: u8 = 64;
 pub const UDX_MSS: usize = 1460;
 
-pub const UDX_MTU: usize = 1400; // TODO: 1200
+/// The size of the packets we send. TODO: start at 1200 and probe for more, as libudx does.
+pub const UDX_MTU: usize = 1400;
+/// The largest packets that are received whole. libudx probes for up to this (its `UDX_MTU_MAX`).
+pub const UDX_MAX_RECEIVED_PACKET_SIZE: usize = 1500;
 pub const UDX_DATA_MTU: usize = UDX_MTU - UDX_HEADER_SIZE;
 pub const UDX_SOCKET_RECEIVING: u32 = 1;
 pub const UDX_SOCKET_BOUND: u32 = 2;
