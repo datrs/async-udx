@@ -1,0 +1,8 @@
+{
+  "name": "udx-js-tests",
+  "version": "0.0.1",
+  "private": true,
+  "dependencies": {
+    "udx-native": "1.19.2"
+  }
+}

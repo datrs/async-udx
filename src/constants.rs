@@ -14,6 +14,10 @@ pub const UDX_MAX_TRANSMITS: u8 = 5;
 pub const UDX_CLOCK_GRANULARITY_MS: Duration = Duration::from_millis(20);
 
 pub const UDX_HEADER_SIZE: usize = 20;
+/// The most selective acks in one packet, as in libudx.
+pub const UDX_MAX_SACKS: usize = 50;
+/// A range of sequence numbers: its start and its end, four bytes each.
+pub const SELECTIVE_ACK_SIZE: usize = 8;
 pub const UDX_MAX_DATA_SIZE: usize = 1380;
 pub const UDX_MAGIC_BYTE: u8 = 255;
 pub const UDX_VERSION: u8 = 1;
@@ -21,7 +25,10 @@ pub const UDX_VERSION: u8 = 1;
 pub const UDX_DEFAULT_TTL: u8 = 64;
 pub const UDX_MSS: usize = 1460;
 
-pub const UDX_MTU: usize = 1400; // TODO: 1200
+/// The size of the packets we send. TODO: start at 1200 and probe for more, as libudx does.
+pub const UDX_MTU: usize = 1400;
+/// The largest packets that are received whole. libudx probes for up to this (its `UDX_MTU_MAX`).
+pub const UDX_MAX_RECEIVED_PACKET_SIZE: usize = 1500;
 pub const UDX_DATA_MTU: usize = UDX_MTU - UDX_HEADER_SIZE;
 pub const UDX_SOCKET_RECEIVING: u32 = 1;
 pub const UDX_SOCKET_BOUND: u32 = 2;
