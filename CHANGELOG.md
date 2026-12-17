@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- All packets that selective acks show to be lost are sent again at once, as the window allows, and
+  not one per round trip. This includes ones lost a second time.
+
 ### Fixed
 
 - Selective acks from a peer are checked. One packet could claim a range of four billion packets and

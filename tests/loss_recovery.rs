@@ -9,7 +9,7 @@
 
 mod js_sender;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{self, IoSliceMut};
 use std::net::{SocketAddr, UdpSocket as PlainSocket};
 use std::sync::{Arc, Mutex};
@@ -163,10 +163,9 @@ async fn one_lost_packet_is_fast_retransmitted() -> io::Result<()> {
     Ok(())
 }
 
-/// Ten packets in a row: after the fast retransmit of the first, each partial ack sends the
-/// next.
+/// Ten packets in a row.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_burst_of_lost_packets_is_recovered_one_round_trip_each() -> io::Result<()> {
+async fn a_burst_of_lost_packets_is_recovered() -> io::Result<()> {
     let elapsed = transfer_dropping((100..110).map(|seq| (seq, 1)).collect()).await?;
     assert_no_retransmit_timeout("a burst of ten lost packets", elapsed);
     Ok(())
@@ -290,6 +289,47 @@ async fn selectively_acked_packets_are_not_sent_again() -> io::Result<()> {
         sent_again.iter().all(|seq| *seq == 0),
         "sent again: {sent_again:?}"
     );
+    Ok(())
+}
+
+/// The peer loses four packets, and does not ack the ones sent again, so none can wait for another.
+#[tokio::test(flavor = "multi_thread")]
+async fn all_lost_packets_are_sent_again_at_once() -> io::Result<()> {
+    let lost = [20, 22, 23, 26];
+    let socket = UdxSocket::bind("127.0.0.1:0")?;
+    let peer = PlainSocket::bind("127.0.0.1:0")?;
+    peer.set_read_timeout(Some(Duration::from_millis(100)))?;
+    let mut stream = socket.connect(peer.local_addr()?, 1, 1)?;
+    let write = tokio::spawn(async move {
+        let _ = stream.write_all(&[7; 60 * DATA_BYTES_PER_PACKET]).await;
+        stream
+    });
+
+    let mut arrived = BTreeSet::new();
+    let mut seen = HashSet::new();
+    let mut sent_again = BTreeSet::new();
+    let mut buffer = [0; 1500];
+    let until = Instant::now() + WITHOUT_A_RETRANSMIT_TIMEOUT;
+    while Instant::now() < until && sent_again.len() < lost.len() {
+        let Ok(length) = peer.recv(&mut buffer) else {
+            continue;
+        };
+        let seq = parse(&buffer[..length]).0;
+        let is_first_time = seen.insert(seq);
+        if lost.contains(&seq) {
+            if !is_first_time {
+                sent_again.insert(seq);
+            }
+            continue;
+        }
+        arrived.insert(seq);
+        let ack = (0..).find(|seq| !arrived.contains(seq)).unwrap();
+        // One range per packet is as valid as joining them.
+        let selective_acks: Vec<_> = arrived.range(ack..).map(|seq| (*seq, seq + 1)).collect();
+        peer.send_to(&packet(0, ack, &selective_acks, &[]), socket.local_addr()?)?;
+    }
+    write.abort();
+    assert_eq!(sent_again, BTreeSet::from(lost));
     Ok(())
 }
 

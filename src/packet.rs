@@ -212,6 +212,8 @@ pub struct Packet {
     pub skip: AtomicBool,
     pub time_sent: AtomicInstant,
     pub transmits: AtomicUsize,
+    /// When it was last queued to be sent, as a count of the stream's transmissions.
+    pub last_transmission: AtomicUsize,
     pub dest: SocketAddr,
     pub header: Header,
     pub buf: PacketBuf,
@@ -259,6 +261,7 @@ impl Packet {
             waiting: AtomicBool::new(false),
             time_sent: AtomicInstant::empty(),
             transmits: AtomicUsize::new(0),
+            last_transmission: AtomicUsize::new(0),
             dest,
             header,
             buf,

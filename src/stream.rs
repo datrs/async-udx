@@ -30,9 +30,10 @@ use crate::udp::UdpState;
 /// Initial slow-start threshold. Lowered to half the data in flight on every loss.
 const INITIAL_SSTHRESH: usize = 0xffff;
 const MAX_SEGMENTS: usize = 10;
-/// Pure acks repeating the same sequence number, while data is outstanding, that mean the packet
-/// after it was lost (TCP's fast retransmit threshold).
-const DUPLICATE_ACKS_FOR_FAST_RETRANSMIT: u32 = 3;
+/// How many packets sent after another must arrive before that one is taken as lost, and not just
+/// overtaken (TCP's fast retransmit threshold). A peer that sends no selective acks shows it by
+/// repeating its ack this many times.
+const LATER_ARRIVALS_THAT_MEAN_LOSS: usize = 3;
 /// Shortest wait for an ack before a loss probe.
 const MIN_LOSS_PROBE_TIMEOUT: Duration = Duration::from_millis(10);
 // const MAX_SEGMENTS: usize = 1;
@@ -161,6 +162,8 @@ impl UdxStream {
             send_queue: VecDeque::new(),
             outgoing: HashMap::new(),
             incoming: BTreeMap::new(),
+            transmission_count: 0,
+            latest_arrived_transmission: 0,
             remote_addr: dest,
             read_waker: None,
             write_waker: None,
@@ -244,6 +247,10 @@ pub(crate) struct UdxStreamInner {
     incoming: BTreeMap<u32, IncomingPacket>,
     outgoing: HashMap<u32, Arc<Packet>>,
     send_queue: VecDeque<PacketRef>,
+    /// Data packets queued to be sent so far, counting those sent again.
+    transmission_count: usize,
+    /// The highest [`Packet::last_transmission`] known to have arrived.
+    latest_arrived_transmission: usize,
 
     remote_id: u32,
     local_id: u32,
@@ -258,7 +265,7 @@ pub(crate) struct UdxStreamInner {
     /// Slow start below this window, congestion avoidance above it.
     ssthresh: usize,
     /// Pure acks in a row that repeated `remote_acked` while data was outstanding.
-    duplicate_acks: u32,
+    duplicate_acks: usize,
     /// Set by a fast retransmit to the highest seq sent at that moment: until the remote acks
     /// past it, an ack that advances but stops short means the next packet was lost too.
     fast_recovery_until: Option<u32>,
@@ -527,7 +534,8 @@ impl UdxStreamInner {
                 queued_retransmits += 1;
                 packet.waiting.store(false, Ordering::SeqCst);
                 self.inflight += packet.len();
-                self.send_queue.push_back(PacketRef::Shared(packet.clone()));
+                let packet = Arc::clone(packet);
+                self.queue_data_packet(packet);
             }
         }
         if queued_retransmits > 0 {
@@ -617,7 +625,7 @@ impl UdxStreamInner {
             }
         }
         self.handle_incoming_max_remote_ack(remote_ack)?;
-        Ok(())
+        self.detect_lost_packets()
     }
 
     /// A pure ack repeating `ack`. On the third, take packet `ack` as lost: retransmit it now
@@ -626,25 +634,59 @@ impl UdxStreamInner {
     /// recovery, RFC 5681 and NewReno, RFC 6582).
     fn on_duplicate_ack(&mut self, ack: u32) -> io::Result<()> {
         self.duplicate_acks += 1;
-        if self.duplicate_acks != DUPLICATE_ACKS_FOR_FAST_RETRANSMIT
+        if self.duplicate_acks != LATER_ARRIVALS_THAT_MEAN_LOSS
             || self.fast_recovery_until.is_some()
         {
             return Ok(());
         }
+        self.enter_fast_recovery();
+        self.retransmit_now(ack)
+    }
+
+    /// Halve the window for a loss, once until everything sent so far is acked.
+    fn enter_fast_recovery(&mut self) {
+        if self.fast_recovery_until.is_some() {
+            return;
+        }
         let old_cwnd = self.cwnd;
-        self.ssthresh = (self.inflight / 2).max(2 * UDX_MTU);
+        // Not `inflight`, which leaves out what was selectively acked.
+        let unacked = (self.seq - self.remote_acked) as usize * UDX_MTU;
+        self.ssthresh = (unacked.min(self.cwnd) / 2).max(2 * UDX_MTU);
         self.cwnd = self.ssthresh;
         self.fast_recovery_until = Some(self.seq);
         debug!(
             lid = self.local_id,
             rid = self.remote_id,
-            seq = ack,
-            "fast retransmit after {} duplicate acks; cwnd {} -> {}",
-            DUPLICATE_ACKS_FOR_FAST_RETRANSMIT,
+            first_unacked = self.remote_acked,
+            "packet loss, entering fast recovery; cwnd {} -> {}",
             old_cwnd,
             self.cwnd
         );
-        self.retransmit_now(ack)
+    }
+
+    /// Find the packets lost according to the selective acks, for
+    /// [`Self::flush_waiting_packets`] to send again as the window allows. Going by the order of
+    /// transmission, not of sequence numbers, this also finds retransmissions that were lost.
+    fn detect_lost_packets(&mut self) -> io::Result<()> {
+        if self.outgoing.len() == (self.seq - self.remote_acked) as usize {
+            // None selectively acked.
+            return Ok(());
+        }
+        for seq in self.remote_acked..self.seq {
+            let Some(packet) = self.outgoing.get(&seq).map(Arc::clone) else {
+                continue;
+            };
+            let is_lost = packet.last_transmission.load(Ordering::SeqCst)
+                + LATER_ARRIVALS_THAT_MEAN_LOSS
+                <= self.latest_arrived_transmission;
+            if is_lost && !packet.waiting.load(Ordering::SeqCst) {
+                self.enter_fast_recovery();
+                count_retransmit(&packet)?;
+                packet.waiting.store(true, Ordering::SeqCst);
+                self.inflight -= packet.len();
+            }
+        }
+        Ok(())
     }
 
     /// Send packet `seq` again at once, outside the congestion window (it is already counted
@@ -668,10 +710,18 @@ impl UdxStreamInner {
             return Ok(());
         }
         count_retransmit(packet)?;
-        self.send_queue
-            .push_back(PacketRef::Shared(Arc::clone(packet)));
+        let packet = Arc::clone(packet);
+        self.queue_data_packet(packet);
         self.wake_driver();
         Ok(())
+    }
+
+    fn queue_data_packet(&mut self, packet: Arc<Packet>) {
+        self.transmission_count += 1;
+        packet
+            .last_transmission
+            .store(self.transmission_count, Ordering::SeqCst);
+        self.send_queue.push_back(PacketRef::Shared(packet));
     }
 
     // fn send_acks(&mut self) {
@@ -724,9 +774,14 @@ impl UdxStreamInner {
         if let Some(recovery_point) = self.fast_recovery_until {
             if self.remote_acked >= recovery_point {
                 self.fast_recovery_until = None;
-            } else {
+            } else if self
+                .outgoing
+                .get(&self.remote_acked)
+                .is_some_and(|packet| packet.transmits.load(Ordering::SeqCst) == 0)
+            {
                 // A partial ack: the remote got the retransmission but is still missing the
-                // packet after it, lost in the same burst. Send that one too, now.
+                // packet after it, lost in the same burst. Send that one too, now, unless
+                // selective acks already showed that it was lost.
                 self.retransmit_now(self.remote_acked)?;
             }
         }
@@ -739,6 +794,13 @@ impl UdxStreamInner {
         }
         self.stats.inflight_bytes -= packet.data_len();
         self.stats.inflight_packets -= 1;
+
+        // Of a packet sent more than once, we cannot tell which transmission arrived.
+        if packet.transmits.load(Ordering::SeqCst) == 0 {
+            self.latest_arrived_transmission = self
+                .latest_arrived_transmission
+                .max(packet.last_transmission.load(Ordering::SeqCst));
+        }
 
         // recalculate timings
         // Karn's rule: only a packet sent once gives an unambiguous round trip time.
@@ -978,7 +1040,7 @@ impl UdxStreamInner {
         self.outgoing.insert(packet.seq(), Arc::clone(&packet));
         // if self.send_queue.is_empty() {
         self.inflight += packet.buf.len();
-        self.send_queue.push_back(PacketRef::Shared(packet));
+        self.queue_data_packet(packet);
         // } else {
         //     packet.waiting.store(true, Ordering::SeqCst);
         // }
