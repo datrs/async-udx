@@ -14,6 +14,10 @@ pub const UDX_MAX_TRANSMITS: u8 = 5;
 pub const UDX_CLOCK_GRANULARITY_MS: Duration = Duration::from_millis(20);
 
 pub const UDX_HEADER_SIZE: usize = 20;
+/// The most selective acks in one packet, as in libudx.
+pub const UDX_MAX_SACKS: usize = 50;
+/// A range of sequence numbers: its start and its end, four bytes each.
+pub const SELECTIVE_ACK_SIZE: usize = 8;
 pub const UDX_MAX_DATA_SIZE: usize = 1380;
 pub const UDX_MAGIC_BYTE: u8 = 255;
 pub const UDX_VERSION: u8 = 1;

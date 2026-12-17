@@ -11,10 +11,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Selective acks: when packets are missing, acks now also say which later ones arrived, as libudx's do.
+  Without them a JS peer waits for a timeout, at least a second, and then sends everything in flight
+  again.
+
 ### Changed
 
 ### Fixed
 
+- Selective acks from a peer are checked. One packet could claim a range of four billion packets and
+  keep the stream busy for minutes, and the last range in each packet was ignored.
+- A packet that acks data we never sent is ignored.
 - Data from JS is no longer corrupted once a stream is busy. JS (libudx) then probes for a larger
   packet size, up to 1500 bytes. Packets over 1400 were cut short, and the padding of its probes was
   taken for data. So was anything between a packet's header and its data.

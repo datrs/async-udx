@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt::{self, Debug};
 use std::io;
 use std::net::SocketAddr;
+use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -17,8 +18,8 @@ use tracing::{debug, trace, warn};
 
 use crate::EventOutgoing;
 use crate::constants::{
-    UDX_CLOCK_GRANULARITY_MS, UDX_HEADER_DATA, UDX_HEADER_END, UDX_HEADER_SACK, UDX_MAX_DATA_SIZE,
-    UDX_MAX_TRANSMITS, UDX_MTU,
+    SELECTIVE_ACK_SIZE, UDX_CLOCK_GRANULARITY_MS, UDX_HEADER_DATA, UDX_HEADER_END, UDX_HEADER_SACK,
+    UDX_MAX_DATA_SIZE, UDX_MAX_SACKS, UDX_MAX_TRANSMITS, UDX_MTU,
 };
 use crate::error::UdxError;
 use crate::mutex::{Mutex, MutexGuard};
@@ -590,6 +591,14 @@ impl UdxStreamInner {
                 Poll::Ready(Some(event)) => match event {
                     EventIncoming::Packet(packet) => {
                         let ack = packet.ack();
+                        if ack > self.seq {
+                            warn!(
+                                ack,
+                                seq = self.seq,
+                                "ignoring a packet that acks unsent data"
+                            );
+                            continue;
+                        }
                         let highest_ack_so_far = self.remote_acked.max(remote_ack);
                         // The receiver acks every data packet with the next seq it expects, so
                         // acks that repeat while data is outstanding mean it got later packets
@@ -697,22 +706,14 @@ impl UdxStreamInner {
         self.loss_probes_without_progress = 0;
 
         while self.remote_acked < ack {
-            self.remote_acked += 1;
-            let packet = self.outgoing.remove(&(self.remote_acked - 1));
-
-            if let Some(packet) = packet {
+            // Already removed if it was selectively acked.
+            if let Some(packet) = self.outgoing.remove(&self.remote_acked) {
                 self.handle_remote_ack_for_packet(&packet);
-            } else {
-                // Received invalid ack (too high)
-                tracing::warn!("received invalid ack (too high)");
             }
+            self.remote_acked += 1;
         }
 
-        if (self.inflight + UDX_MTU) <= self.cwnd
-            && let Some(waker) = self.write_waker.take()
-        {
-            waker.wake();
-        }
+        self.wake_writer_if_there_is_room();
 
         // reset rto, since things are moving forward.
         self.rto_timeout
@@ -765,22 +766,51 @@ impl UdxStreamInner {
         packet.skip.store(true, Ordering::SeqCst);
     }
 
+    fn wake_writer_if_there_is_room(&mut self) {
+        if (self.inflight + UDX_MTU) <= self.cwnd
+            && let Some(waker) = self.write_waker.take()
+        {
+            waker.wake();
+        }
+    }
+
+    /// Packets the remote has although it is missing earlier ones. Each selective ack is the first
+    /// sequence number of a range, and the one after its last.
     fn handle_incoming_sacks(&mut self, buf: &[u8]) {
-        // TODO
-        // let mut n = 0;
-        let mut i = 0;
-        while i + 8 < buf.len() {
-            let start = read_u32_le(&buf[i..(i + 4)]);
-            i += 4;
-            let end = read_u32_le(&buf[i..(i + 4)]);
-            i += 4;
-            for i in start..end {
-                let packet = self.outgoing.remove(&i);
-                if let Some(packet) = packet {
+        for range in buf.as_chunks::<SELECTIVE_ACK_SIZE>().0 {
+            let (start, end) = range.split_at(4);
+            // The remote can claim anything, so only look at what it may not have acked yet.
+            let start = read_u32_le(start).max(self.remote_acked);
+            let end = read_u32_le(end).min(self.seq);
+            for seq in start..end {
+                if let Some(packet) = self.outgoing.remove(&seq) {
                     self.handle_remote_ack_for_packet(&packet);
                 }
             }
         }
+        self.wake_writer_if_there_is_room();
+    }
+
+    /// The ranges of packets we have after the first missing one, encoded as
+    /// [`Self::handle_incoming_sacks`] reads them.
+    fn encode_selective_acks(&self) -> Vec<u8> {
+        let mut ranges: Vec<Range<u32>> = Vec::new();
+        for (&seq, _) in self.incoming.range(self.ack..) {
+            if let Some(range) = ranges.last_mut()
+                && range.end == seq
+            {
+                range.end += 1;
+            } else if ranges.len() < UDX_MAX_SACKS {
+                ranges.push(seq..seq + 1);
+            } else {
+                break;
+            }
+        }
+        ranges
+            .iter()
+            .flat_map(|range| [range.start, range.end])
+            .flat_map(u32::to_le_bytes)
+            .collect()
     }
 
     // fn process_packet
@@ -868,11 +898,6 @@ impl UdxStreamInner {
         //     self.handle_recv_message(packet)
         // }
 
-        // check if received ack is out of bounds
-        if header.ack > self.seq {
-            return;
-        }
-
         // let is_limited = self.inflight + 2 * UDX_MSS < self.cwnd * UDX_MSS;
 
         // congestion control..
@@ -913,11 +938,15 @@ impl UdxStreamInner {
     }
 
     fn send_state_packet(&mut self) {
-        let mut typ = 0;
-        if let Some(_error) = &self.error {
-            typ |= UDX_HEADER_END;
-        }
-        let packet = self.create_packet(typ, &[]);
+        let (typ, selective_acks) = if self.error.is_some() {
+            (UDX_HEADER_END, vec![])
+        } else {
+            match self.encode_selective_acks() {
+                selective_acks if selective_acks.is_empty() => (0, selective_acks),
+                selective_acks => (UDX_HEADER_SACK, selective_acks),
+            }
+        };
+        let packet = self.create_packet(typ, &selective_acks);
         self.send_queue.push_back(PacketRef::Owned(packet));
         self.wake_driver();
         self.stats.tx_packets += 1;
