@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Data from JS is no longer corrupted once a stream is busy. JS (libudx) then probes for a larger
   packet size, up to 1500 bytes. Packets over 1400 were cut short, and the padding of its probes was
   taken for data. So was anything between a packet's header and its data.
+- Reading with less room than the next packet needs no longer loses bytes. The part that fit was taken
+  off the stream, but the read was reported as still pending. Encrypted connections then failed to
+  decrypt and were dropped, often when receiving a lot of data.
 - Sockets ask for a 1 MB receive buffer, as libudx does, instead of the system's default. Bursts from a
   fast peer overflowed it, and 50 MB from JS over loopback took 4 to 8 s instead of 0.15 s. Linux
   allows at most `net.core.rmem_max`.

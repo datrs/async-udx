@@ -92,6 +92,32 @@ async fn a_burst_before_the_socket_is_read_arrives_whole() {
     assert!(received == data.repeat(PACKET_COUNT as usize));
 }
 
+/// A read used to lose the bytes it got if it had no room for the rest of the packet.
+#[tokio::test]
+async fn packets_larger_than_the_read_buffer_arrive_whole() {
+    let socket = UdxSocket::bind("127.0.0.1:0").unwrap();
+    let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut stream = socket.connect(sender.local_addr().unwrap(), 1, 1).unwrap();
+
+    let data = contents(2000);
+    for (seq, part) in (0..).zip(data.chunks(1000)) {
+        sender
+            .send_to(&data_packet(seq, 0, part), socket.local_addr().unwrap())
+            .unwrap();
+    }
+
+    let mut received: Vec<u8> = Vec::new();
+    while received.len() < data.len() {
+        let mut buffer = [0; 300];
+        let length = timeout(Duration::from_secs(5), stream.read(&mut buffer))
+            .await
+            .expect("timed out, so bytes were lost")
+            .unwrap();
+        received.extend(&buffer[..length]);
+    }
+    assert!(received == data, "the data is not what was sent");
+}
+
 /// Stops Node.js when the test ends, however it does.
 struct Sender(Child);
 

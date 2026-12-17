@@ -897,6 +897,7 @@ impl UdxStreamInner {
                 buf.put_slice(&packet.buf[start..end]);
                 packet.read_offset = end;
                 self.incoming.insert(packet.header.seq, packet);
+                did_read = true;
                 break;
             }
 
