@@ -67,6 +67,31 @@ async fn padded_and_largest_packets_arrive_whole() {
     assert!(received == data, "the data is not what was sent");
 }
 
+/// JS sends in bursts, and what does not fit in the receive buffer is lost.
+#[tokio::test]
+async fn a_burst_before_the_socket_is_read_arrives_whole() {
+    // More than fit in Linux's default buffer (90), fewer than in the largest many systems allow.
+    const PACKET_COUNT: u32 = 150;
+    let socket = UdxSocket::bind("127.0.0.1:0").unwrap();
+    let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut stream = socket.connect(sender.local_addr().unwrap(), 1, 1).unwrap();
+
+    let data = contents(LARGEST_PACKET - 20);
+    // This test has one thread, so the socket is first read at the `await` below.
+    for seq in 0..PACKET_COUNT {
+        sender
+            .send_to(&data_packet(seq, 0, &data), socket.local_addr().unwrap())
+            .unwrap();
+    }
+
+    let mut received = vec![0; data.len() * PACKET_COUNT as usize];
+    timeout(Duration::from_secs(5), stream.read_exact(&mut received))
+        .await
+        .expect("timed out, so packets were lost")
+        .unwrap();
+    assert!(received == data.repeat(PACKET_COUNT as usize));
+}
+
 /// Stops Node.js when the test ends, however it does.
 struct Sender(Child);
 

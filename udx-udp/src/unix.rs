@@ -52,6 +52,7 @@ impl UdpSocket {
     pub fn from_std(socket: std::net::UdpSocket) -> io::Result<UdpSocket> {
         socket.set_nonblocking(true)?;
         init(&socket)?;
+        super::enlarge_receive_buffer(&socket)?;
         let now = Instant::now();
         Ok(UdpSocket {
             io: AsyncFd::new(socket)?,
