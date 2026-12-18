@@ -212,7 +212,8 @@ fn init(io: &std::net::UdpSocket) -> io::Result<()> {
 
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 fn send(
-    state: &UdpState,
+    // Only Linux turns off segmentation offload after an error.
+    #[cfg_attr(not(target_os = "linux"), expect(unused_variables))] state: &UdpState,
     io: &std::net::UdpSocket,
     last_send_error: &mut Instant,
     transmits: &[Transmit],
@@ -510,6 +511,8 @@ fn prepare_recv(
     hdr.msg_flags = 0;
 }
 
+// The cast is needed on macOS, where cmsg_len is u32, not usize.
+#[allow(clippy::unnecessary_cast)]
 fn decode_recv(
     name: &MaybeUninit<libc::sockaddr_storage>,
     hdr: &libc::msghdr,
@@ -530,7 +533,7 @@ fn decode_recv(
                 // Temporary hack around broken macos ABI. Remove once upstream fixes it.
                 // https://bugreport.apple.com/web/?problemID=48761855
                 if cfg!(target_os = "macos")
-                    && cmsg.cmsg_len == libc::CMSG_LEN(mem::size_of::<u8>() as _) as usize
+                    && cmsg.cmsg_len as usize == libc::CMSG_LEN(mem::size_of::<u8>() as _) as usize
                 {
                     ecn_bits = cmsg::decode::<u8>(cmsg);
                 } else {

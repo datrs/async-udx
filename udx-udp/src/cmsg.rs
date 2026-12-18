@@ -34,11 +34,13 @@ impl<'a> Encoder<'a> {
     /// # Panics
     /// - If insufficient buffer space remains.
     /// - If `T` has stricter alignment requirements than `cmsghdr`
+    // The casts are needed on macOS, where msg_controllen and cmsg_len are u32, not usize.
+    #[allow(clippy::unnecessary_cast)]
     pub fn push<T: Copy>(&mut self, level: libc::c_int, ty: libc::c_int, value: T) {
         assert!(mem::align_of::<T>() <= mem::align_of::<libc::cmsghdr>());
         let space = unsafe { libc::CMSG_SPACE(mem::size_of_val(&value) as _) as usize };
         assert!(
-            self.hdr.msg_controllen >= self.len + space,
+            self.hdr.msg_controllen as usize >= self.len + space,
             "control message buffer too small. Required: {}, Available: {}",
             self.len + space,
             self.hdr.msg_controllen
@@ -71,11 +73,13 @@ impl<'a> Drop for Encoder<'a> {
 /// # Safety
 ///
 /// `cmsg` must refer to a cmsg containing a payload of type `T`
+// The cast is needed on macOS, where cmsg_len is u32, not usize.
+#[allow(clippy::unnecessary_cast)]
 pub unsafe fn decode<T: Copy>(cmsg: &libc::cmsghdr) -> T {
     unsafe {
         assert!(mem::align_of::<T>() <= mem::align_of::<libc::cmsghdr>());
         debug_assert_eq!(
-            cmsg.cmsg_len,
+            cmsg.cmsg_len as usize,
             libc::CMSG_LEN(mem::size_of::<T>() as _) as usize
         );
         ptr::read(libc::CMSG_DATA(cmsg) as *const T)
