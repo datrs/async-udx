@@ -18,11 +18,12 @@ maintenance = { status = "experimental" }
 [dependencies]
 socket2 = "0.4"
 tracing = "0.1.10"
-tokio = { version = "1.0.1", features = ["net"] }
+# 1.53.3 added `AsyncFd::register`.
+tokio = { version = "1.53.3", features = ["net"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.69"
 
 [dev-dependencies]
 # The README's example, run as a doctest.
-tokio = { version = "1.0.1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1.53.3", features = ["macros", "rt-multi-thread"] }

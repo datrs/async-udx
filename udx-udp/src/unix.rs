@@ -54,8 +54,11 @@ impl UdpSocket {
         init(&socket)?;
         super::enlarge_receive_buffer(&socket)?;
         let now = Instant::now();
+        // SAFETY: the `AsyncFd` takes ownership of the socket, which keeps its file descriptor
+        // open, and unchanged, until the socket is dropped.
+        let io = unsafe { AsyncFd::register(socket)? };
         Ok(UdpSocket {
-            io: AsyncFd::new(socket)?,
+            io,
             last_send_error: now.checked_sub(2 * IO_ERROR_LOG_INTERVAL).unwrap_or(now),
         })
     }

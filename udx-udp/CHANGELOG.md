@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Requires tokio 1.53.3, for `AsyncFd::register`, which replaces the deprecated `AsyncFd::new`.
+
 ### Fixed
 
 - Build on macOS again, where `msg_controllen` and `cmsg_len` are `u32`.
