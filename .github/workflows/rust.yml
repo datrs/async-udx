@@ -25,3 +25,27 @@ jobs:
       run: cargo test 
     - name: Run clippy
       run: cargo clippy
+
+  # Type-checks and lints the code for other platforms from Linux. This needs no linker or SDK
+  # for the target, so it catches compile errors (like a field that is u32 on one platform and
+  # usize on another) but runs no tests there.
+  check-other-targets:
+
+    runs-on: ubuntu-latest
+
+    strategy:
+      matrix:
+        target:
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
+          - x86_64-pc-windows-msvc
+          - aarch64-unknown-linux-gnu
+          - aarch64-linux-android
+          - aarch64-apple-ios
+
+    steps:
+    - uses: actions/checkout@v2
+    - name: Install target
+      run: rustup target add ${{ matrix.target }}
+    - name: Run clippy
+      run: cargo clippy --workspace --all-targets --target ${{ matrix.target }} -- -D warnings
